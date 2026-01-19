@@ -13,7 +13,7 @@ from enum import Enum
 # === CONFIGURAZIONE ===
 WAKE_RETRY_INTERVAL = 15    
 POWER_BUFFER_W = 250        
-STABLE_GRID_WAIT = 60       
+STABLE_GRID_WAIT = 10       
 HYSTERESIS_PCT = 5          
 PLUG_GRACE_SECONDS = 10
 
@@ -369,11 +369,37 @@ class TeslaBrain:
                 self._charge_complete_notified = False
 
         # === FINE / COMPLETATA ===
-        if (d.action == Action.STOP_CHARGE or state.chg_state == "Complete") and self._session_active and not self._charge_complete_notified:
-            if state.soc >= state.target_soc or state.chg_state == "Complete":
-                self._send_notification(d, 'charge_complete', soc=state.soc)
+        # Send completion notification when the car reports "Complete" even if
+        # the internal session flag was cleared earlier. Use _charge_complete_notified
+        # to avoid duplicate notifications.
+        # Completion logic: handle stop, car-reported 'Complete' or internal
+        # reason 'Target Raggiunto'. Use _charge_complete_notified to avoid
+        # duplicate notifications.
+        if ((d.action == Action.STOP_CHARGE and self._session_active and not self._charge_complete_notified)
+           or (state.chg_state == "Complete" and not self._charge_complete_notified)
+           or (getattr(d, 'reason', '') == "Target Raggiunto" and not self._charge_complete_notified)):
+            # Determine notification type and detail, then call send_notification once
+            reason_val = getattr(d, 'reason', '')
+            if reason_val == "Target Raggiunto" or state.soc >= state.target_soc:
+                notify_type = 'charge_complete'
+                detail_text = "SOC Target Raggiunto"
+            elif state.chg_state == "Complete":
+                notify_type = 'charge_complete'
+                detail_text = "Carica completata automaticamente dall'auto"
             else:
-                self._send_notification(d, 'stop_charge', msg="Stop Manuale o Pausa")
+                notify_type = 'stop_charge'
+                detail_text = "Stop Manuale o Pausa"
+
+            self._send_notification(
+                d,
+                notify_type,
+                soc=state.soc,
+                range_now=state.range_now,
+                session_kwh=d.session_kwh,
+                session_eff=d.session_eff,
+                detail=detail_text,
+            )
+
             self._charge_complete_notified = True
             self._session_active = False
 
@@ -522,13 +548,25 @@ class TeslaBrain:
             return False, "Carica Completa", "Carica Completa (Auto)", "Completato"
 
         # 3. TARGET RAGGIUNTO
+        # Nota: se il target software è 100% oppure il limite auto è inferiore al target software
+        # (es. auto-setpoint < software-setpoint), non forzare lo stop qui: lasciare che la
+        # vettura termini la sessione e segnali 'Complete'. In questi casi manteniamo la
+        # richiesta di carica fino a quando l'auto non riporta chg_state == 'Complete'.
         if state.soc >= state.target_soc:
+            if state.target_soc == 100 or state.car_charge_limit < state.target_soc:
+                self._log(f"EVAL: SOC {state.soc}% >= Target {state.target_soc}% but special-case (100% or auto-limit lower) -> keep until Complete")
+                return True, "In Carica (Attesa Complete)", f"SOC {state.soc}% >= Target {state.target_soc}% (mantieni fino a Complete)", "ADESSO"
             self._session_active = False
             self._log(f"EVAL: SOC {state.soc}% >= Target {state.target_soc}% -> False")
             return False, "Target Raggiunto", f"SOC {state.soc}% >= Target {state.target_soc}%", "Target OK"
 
         # 4. LIMITE AUTO (Override)
+        # Se il limite auto è inferiore al target software e l'auto sta caricando, non fermiamo
+        # la ricarica qui: aspettiamo che la macchina dichiari 'Complete'.
         if state.soc >= state.car_charge_limit and state.target_soc > state.car_charge_limit:
+            if state.target_soc == 100 or state.car_charge_limit < state.target_soc:
+                self._log(f"EVAL: SOC {state.soc}% >= Limite Auto {state.car_charge_limit}% but special-case -> keep until Complete")
+                return True, "In Carica (Attesa Complete)", f"SOC {state.soc}% >= Limite Auto {state.car_charge_limit}% (mantieni fino a Complete)", "ADESSO"
             self._session_active = False
             self._log(f"EVAL: SOC {state.soc}% >= Limite Auto {state.car_charge_limit}% -> False")
             return False, "Limite Auto", f"Limite auto {state.car_charge_limit}% raggiunto", "Limite Auto"
@@ -558,11 +596,7 @@ class TeslaBrain:
             # Caso 3: cavo inserito in questo ciclo -> probabile auto-start, non recover
             elif plug_inserted_now:
                 self._log(f"EVAL: Avvio ricarica subito dopo inserimento cavo -> Auto-start rilevato, non recupero sessione")
-                # notify and block recover due to immediate plug-in auto-start
-                try:
-                    self._send_notification(d, 'auto_start_blocked', delta=0, when='immediate')
-                except Exception:
-                    pass
+                self._send_notification(d, 'auto_start_blocked', delta=0, when='immediate')
                 return False, "Auto-Start Cavo", "Avvio da inserimento cavo (skip recover)", start_time_str
             # Caso 4: cavo inserito poco prima (within grace) -> auto-start, non recover
             elif prev_last_plugged_at and prev_last_plugged_at > 0:
@@ -649,11 +683,7 @@ class TeslaBrain:
         d.est_range_at_target = int((state.range_now / state.soc) * state.target_soc) if state.soc > 0 else 0
 
         if self._session_active and self._was_switch_on and not state.ha_switch_on:
-            # Invia notifica Telegram per stop utente (switch manuale)
-            try:
-                self._send_notification(d, 'stop_charge', msg="Stop Manuale (switch)")
-            except Exception:
-                pass
+            self._send_notification(d, 'stop_charge', msg="Stop Manuale (switch)")
             self._session_active = False
             self._log("STOP UTENTE: Switch HA spento manualmente -> Reset Sessione")
             d.status = "Stop Utente"
@@ -722,16 +752,9 @@ class TeslaBrain:
 
         self._update_session_stats(state, d)
 
-        # Se la motivo è 'Target Raggiunto' invia immediatamente la notifica di fine ricarica
-        if reason == "Target Raggiunto" and not self._charge_complete_notified:
-            self._send_notification(
-                d,
-                'charge_complete',
-                soc=state.soc,
-                session_kwh=d.session_kwh,
-                session_eff=d.session_eff,
-            )
-            self._charge_complete_notified = True
+        # NOTE: completion notifications for target reached are handled in
+        # _detect_events to centralize end-of-session logic and avoid
+        # duplicate messages.
 
 
         if should and d.calc_amps < state.min_amps:
@@ -753,11 +776,6 @@ class TeslaBrain:
             if state.chg_state == "Charging" and not state.clim_on:
                  d.action = Action.STOP_CHARGE
                  d.switch_cmd = False
-                 self._send_notification(d, 'stop_charge', 
-                                         msg="Carica fermata dal sistema → SOC Target Raggiunto o Condizioni Non Soddisfatte",
-                                         soc=state.soc, 
-                                         soc_target=state.target_soc,
-                                         range_now=state.range_now)
             self._first_run = False
             self._detect_events(state, d, should)
             return d
