@@ -13,10 +13,11 @@ from enum import Enum
 # === CONFIGURATION ===
 WAKE_RETRY_INTERVAL = 15    
 POWER_BUFFER_W = 250        
-STABLE_GRID_WAIT = 1      
+STABLE_GRID_WAIT = 60      
 HYSTERESIS_PCT = 5          
 PLUG_GRACE_SECONDS = 10
 NOTIFICATION_TIMES = 1 
+AMPS_RAMP_UP_STEP = 0.2
 
 # === ENUMS ===
 class Action(Enum):
@@ -112,6 +113,8 @@ class TeslaBrain:
         self._waiting_complete_notified: bool = False
         self._gestione_only_overload_pause: bool = False
         self._pending_recovery_notification: bool = False
+
+        self._last_cmd_amps: float = 5.0
 
         self._session_start_wall: Optional[float] = None
         self._session_start_tesla: Optional[float] = None
@@ -907,30 +910,65 @@ class TeslaBrain:
         if is_charging: self._grid_stable_since = None 
 
         # --- 8. ATTIVAZIONE / REGOLAZIONE ---
-        target_amps = max(state.min_amps, min(d.calc_amps, state.max_amps))
+        # 1. Calculate raw target based on grid availability (Integer)
+        raw_target_amps = max(state.min_amps, min(d.calc_amps, state.max_amps))
+        
+        # 2. RAMP LOGIC (Gradual UP, Instant DOWN)
+        # If charging just started, reset memory to min float
+        if not is_charging and d.action == Action.START_CHARGE:
+             self._last_cmd_amps = float(state.min_amps)
+        
+        final_amps = float(raw_target_amps)
+        
+        if raw_target_amps > self._last_cmd_amps:
+            # RAMP UP: Use float math for smooth increase
+            # Example: 5.0 -> 5.2 -> 5.4 ... -> 6.0
+            new_val = self._last_cmd_amps + AMPS_RAMP_UP_STEP
+            final_amps = min(float(raw_target_amps), new_val)
+            
+            # Log only when integer part changes to reduce spam
+            if int(final_amps) > int(self._last_cmd_amps):
+                 self._log(f"RAMP UP: Increasing {self._last_cmd_amps:.1f}A -> {final_amps:.1f}A (Target {raw_target_amps}A)")
+                 
+        elif raw_target_amps < self._last_cmd_amps:
+            # RAMP DOWN: Instant cut
+            final_amps = float(raw_target_amps)
+            self._log(f"RAMP DOWN: Instant cut {self._last_cmd_amps:.1f}A -> {final_amps:.1f}A")
+            
+        # Update memory (float)
+        self._last_cmd_amps = final_amps
+        
+        # 3. Apply final command (Convert to Integer for Tesla API)
+        target_amps = int(final_amps)
+        
         est_kw = (target_amps * state.volt) / 1000.0
         d.status = f"Carica @ {target_amps}A ({est_kw:.1f} kW)"
         
+        # Voltage check suppression
         if is_charging and state.real_amps > 0:
             diff = target_amps - state.real_amps
-            if diff >= 2: d.status = f"⚠️ Limitata ({state.real_amps:.0f}/{target_amps}A)"
+            # Allow diff if we are still ramping up towards raw target
+            if diff >= 3 and raw_target_amps == target_amps: 
+                 d.status = f"⚠️ Limitata ({state.real_amps:.0f}/{target_amps}A)"
 
         d.switch_cmd = True
         d.color = "green"
         
         if not is_charging:
              d.action = Action.START_CHARGE
+             d.amps_cmd = state.min_amps 
         elif state.current_amps != target_amps:
              d.action = Action.SET_AMPS
+             d.amps_cmd = target_amps
         else:
              d.action = Action.NONE
+             d.amps_cmd = target_amps
         
-        d.amps_cmd = target_amps
         if state.chg_state == "Charging":
             d.sensor_info = f"Target: {state.target_soc}% • Fine: {d.end_time}"
 
         self._first_run = False
         
         self._detect_events(state, d, should)
-        self._last_chg_state = state.chg_state # CRITICAL FIX: Aggiorno SOLO ALLA FINE
+        self._last_chg_state = state.chg_state 
         return d
