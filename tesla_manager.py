@@ -19,7 +19,7 @@ class TeslaLoadManager(hass.Hass):
             return
 
         # Loop ogni 10 secondi
-        self.run_every(self.loop_control, "now", 10)
+        self.run_every(self.loop_control, "now", 1)
 
     def _safe_log(self, msg):
         """Rimuove caratteri speciali solo per i log di AppDaemon."""

@@ -18,6 +18,7 @@ HYSTERESIS_PCT = 5
 PLUG_GRACE_SECONDS = 10
 NOTIFICATION_TIMES = 1 
 AMPS_RAMP_UP_STEP = 0.2
+LOW_VOLTAGE_TIMEOUT = 30
 
 # === ENUMS ===
 class Action(Enum):
@@ -126,6 +127,10 @@ class TeslaBrain:
         self._last_milestone_soc: int = 0
         self._last_milestone_time: Optional[datetime.datetime] = None
         self._last_milestone_kwh: float = 0.0
+        
+        # Low voltage tracking (30s persistence)
+        self._low_voltage_since: Optional[datetime.datetime] = None
+        self._low_voltage_threshold_secs: int = LOW_VOLTAGE_TIMEOUT
 
     def _log(self, msg: str):
         if self._log_cb:
@@ -289,13 +294,21 @@ class TeslaBrain:
     def _calculate_schedule(self, state: TeslaState) -> ScheduleResult:
         result = ScheduleResult()
         
-        if state.mode not in [Mode.SMART.value, Mode.MANUAL.value]:
+        # Supporto anche Gestione Only per il calcolo del tempo di fine
+        if state.mode not in [Mode.SMART.value, Mode.MANUAL.value, Mode.MANAGEMENT_ONLY.value]:
             return result
         
         try:
             now = datetime.datetime.now()
-            effective_target = min(state.target_soc, state.car_charge_limit)
-            result.target_limited = state.car_charge_limit < state.target_soc
+            
+            # Per Gestione Only, usa il limite auto come target
+            if state.mode == Mode.MANAGEMENT_ONLY.value:
+                effective_target = state.car_charge_limit
+                result.target_limited = False
+            else:
+                effective_target = min(state.target_soc, state.car_charge_limit)
+                result.target_limited = state.car_charge_limit < state.target_soc
+                
             kwh_needed = max(0, ((effective_target - state.soc) / 100.0) * state.battery_capacity)
             
             if kwh_needed <= 0:
@@ -303,42 +316,61 @@ class TeslaBrain:
                 result.end_str = f"Limite ({state.car_charge_limit}%)" if result.target_limited else "Target OK"
                 return result
             
-            # Calcolo potenza
+            # Calcolo potenza - SEMPRE basato sulla corrente e tensione reali se in carica
             if state.chg_state == "Charging" and state.real_amps > 1:
                 amps_for_calc = float(state.real_amps)
+                volt_for_calc = state.volt if state.volt > 200 else 230.0
             else:
                 amps_for_calc = max(1.0, float(state.max_amps) * 0.8)
+                volt_for_calc = 230.0  # Stima quando non in carica
 
-            avg_power_kw = (amps_for_calc * 230.0) / 1000.0 
-            hours_needed = (kwh_needed / avg_power_kw) * 1.0 
+            avg_power_kw = (amps_for_calc * volt_for_calc) / 1000.0 
+            hours_needed = (kwh_needed / avg_power_kw) * 1.0
+            
+            self._log(f"SCHEDULE CALC: amps={amps_for_calc:.1f}A, volt={volt_for_calc:.0f}V, power={avg_power_kw:.2f}kW, kwh_needed={kwh_needed:.2f}, hours={hours_needed:.2f}h") 
             
             def format_end_str(end_dt: datetime.datetime) -> str:
                 end_str = end_dt.strftime("%H:%M")
                 return f"{end_str} ({state.car_charge_limit}%)" if result.target_limited else end_str
             
-            # LOGICA MANUALE
+            # GESTIONE ONLY - calcola sempre da ADESSO
+            if state.mode == Mode.MANAGEMENT_ONLY.value:
+                result.start_dt = now
+                result.end_dt = now + datetime.timedelta(hours=hours_needed)
+                result.start_str = "---"
+                result.end_str = format_end_str(result.end_dt)
+                result.is_valid = True
+                if self._last_end_time != result.end_str:
+                    self._log(f"SCHEDULE GESTIONE ONLY: Fine stimata ricalcolata: {result.end_str}")
+                self._last_end_time = result.end_str
+                return result
+            
+            # LOGICA MANUALE - calcola sempre da ADESSO
             if state.mode == Mode.MANUAL.value:
                 result.start_dt = now
                 result.end_dt = now + datetime.timedelta(hours=hours_needed)
                 result.start_str = "ADESSO"
                 result.end_str = format_end_str(result.end_dt)
                 result.is_valid = True
-                self._log_schedule_change(state, "manual", result.end_str, "")
+                if self._last_end_time != result.end_str:
+                    self._log(f"SCHEDULE MANUALE: Fine stimata ricalcolata: {result.end_str}")
+                self._last_end_time = result.end_str
                 return result
             
-            # LOGICA SMART
+            # LOGICA SMART - calcola sempre da ADESSO quando in carica
             dh, dm = map(int, state.dep_time.split(':'))
             dep_dt = now.replace(hour=dh, minute=dm, second=0, microsecond=0)
             if dep_dt <= now: dep_dt += datetime.timedelta(days=1)
             
-            if state.chg_state == "Charging" and state.ha_switch_on:
+            # Sempre calcola da ADESSO se in carica (indipendentemente dallo switch)
+            if state.chg_state == "Charging":
                 result.start_dt = now
                 result.start_str = "ADESSO"
                 result.end_dt = now + datetime.timedelta(hours=hours_needed)
                 result.end_str = format_end_str(result.end_dt)
                 result.is_valid = True
                 if self._last_end_time != result.end_str:
-                      self._log(f"SCHEDULE: In Carica -> Fine ricalcolata su ADESSO: {result.end_str}")
+                      self._log(f"SCHEDULE SMART: In Carica -> Fine ricalcolata su ADESSO: {result.end_str}")
                 self._last_end_time = result.end_str
                 return result
             
@@ -532,6 +564,7 @@ class TeslaBrain:
             self._session_active = False
             self._charge_complete_notified = False
             self._low_voltage_notified = False
+            self._low_voltage_since = None
             # Removed separate flag reset for gestione_only
             try:
                 self._last_plugged_at = 0.0
@@ -655,16 +688,27 @@ class TeslaBrain:
              # Transition A covers it sufficiently with "Start Charge". 
              pass
 
-        # Voltage Monitoring
+        # Voltage Monitoring (con timer 30 secondi di persistenza)
         if is_charging and d.amps_cmd and state.real_amps > 0:
-            if (d.amps_cmd - state.real_amps) >= 2:
-                if not self._low_voltage_notified:
-                    self._send_notification(d, 'voltage_problem', target_amp=d.amps_cmd, real_amps=int(state.real_amps), volt=state.volt)
-                    self._low_voltage_notified = True
-                    self._log(f"WARNING: Corrente limitata! Richiesti {d.amps_cmd}A, Reali {state.real_amps}A")
+            if (d.amps_cmd - state.real_amps) >= 1:
+                # Condizione di tensione bassa rilevata
+                if self._low_voltage_since is None:
+                    self._low_voltage_since = now
+                    self._log(f"VOLTAGE: Rilevata differenza corrente ({d.amps_cmd}A vs {state.real_amps}A) - avvio timer 30s")
+                else:
+                    elapsed = (now - self._low_voltage_since).total_seconds()
+                    if elapsed >= self._low_voltage_threshold_secs and not self._low_voltage_notified:
+                        self._send_notification(d, 'voltage_problem', target_amp=d.amps_cmd, real_amps=int(state.real_amps), volt=state.volt)
+                        self._low_voltage_notified = True
+                        self._log(f"WARNING: Corrente limitata per oltre 30s! Richiesti {d.amps_cmd}A, Reali {state.real_amps}A")
             else:
+                # Differenza rientrata, reset timer
+                if self._low_voltage_since is not None:
+                    self._log(f"VOLTAGE: Differenza rientrata - reset timer")
+                self._low_voltage_since = None
                 self._low_voltage_notified = False
         elif not is_charging:
+            self._low_voltage_since = None
             self._low_voltage_notified = False
 
         # SOC Milestone (Every 10%)

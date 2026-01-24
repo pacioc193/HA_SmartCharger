@@ -1,0 +1,65 @@
+tesla_manager:
+  # ==========================================
+  # 1. AppDaemon Configuration
+  # ==========================================
+  module: tesla_manager                  # The Python file name (tesla_manager.py)
+  class: TeslaLoadManager                # The class name defined inside the Python script
+
+  # ==========================================
+  # 2. Master Control
+  # ==========================================
+  mode_selector: input_select.steve_smart_mode  # Master mode selector (Off, Manual, Smart, Management Only)
+
+  # ==========================================
+  # 3. User Configuration (Helpers)
+  # ==========================================
+  soc_setpoint_helper: input_number.steve_soc_setpoint           # Target battery percentage to reach (e.g., 80%)
+  departure_time_helper: input_datetime.steve_orario_di_partenza # Desired departure time for Smart charging logic
+  battery_capacity_helper: input_number.steve_capacita_batteria_kwh # Total battery capacity of the vehicle (kWh)
+  power_limit_helper: input_number.steve_limite_potenza_casa     # Maximum power allowed for the whole house (W)
+  min_amps_helper: input_number.steve_minima_corrente            # Minimum charging current allowed (usually 5A or 6A)
+  max_amps_helper: input_number.steve_massima_corrente           # Maximum charging current allowed (e.g., 16A)
+
+  # ==========================================
+  # 4. Car Status (Read-Only)
+  # ==========================================
+  tesla_state_entity: sensor.tesla_model_y_sleep_status          # Car API connectivity status (online, asleep, offline)
+  tesla_charging_state_entity: sensor.steve_stato_ricarica       # Charging status (Charging, Stopped, Complete, Disconnected)
+  tesla_soc_entity: sensor.tesla_usable_battery_level            # Current battery percentage (%)
+  tesla_range_entity: sensor.tesla_ideal_battery_range_km        # Current estimated range in km
+  tesla_power_entity: sensor.garage_potenza                      # Real-time power consumption of the car (W)
+  tesla_energy_added_entity: sensor.tesla_charge_energy_added    # Energy added during the current session (reported by car)
+  tesla_charge_limit_entity: number.tesla_model_y_charging_limit # Charge limit set inside the car (to detect conflicts)
+  tesla_climate_entity: climate.tesla_model_y_climate            # Climate status (used to prioritize power if HVAC is on)
+  cable_entity: binary_sensor.steve_ultimo_stato_cavo            # Binary sensor indicating if the charging cable is plugged in
+
+  # ==========================================
+  # 5. Grid & Infrastructure (Read-Only)
+  # ==========================================
+  grid_power_entity: sensor.evcc_virtual_grid_power               # Grid exchange power (W); Positive = Import, Negative = Export
+  wall_energy_entity: sensor.garage_energia                       # Cumulative energy counter from the wallbox/meter (kWh)
+  voltage_entity: sensor.tesla_charger_voltage                    # Real-time voltage (V) used to calculate Amps from Watts
+  tesla_amps_actual_entity: sensor.tesla_charger_actual_current   # Actual charging current (Amps) reported by the car
+
+  # ==========================================
+  # 6. Controls (Write/Action)
+  # ==========================================
+  charger_switch: switch.tesla_model_y_charger         # Switch to Start/Stop the charging process
+  tesla_amps_entity: number.tesla_model_y_charging_current # Entity to dynamically set the charging current (Amps)
+  wake_up_button: button.tesla_model_y_wake_up_car     # Button to wake the car from sleep mode
+
+  # ==========================================
+  # 7. Algorithm Outputs (Sensors)
+  # ==========================================
+  sensor_algorithm_state: sensor.steve_tesla_manager_status      # Main status text of the manager (e.g., "Charging @ 10A")
+  sensor_info_display: sensor.steve_manager_info_display         # Detailed info/reason for the current state (e.g., "Waiting for grid")
+  sensor_inizio_consigliato: sensor.steve_orario_inizio_consigliato # Calculated optimal start time (Smart mode)
+  sensor_fine_carica: sensor.steve_fine_ricarica_stimata         # Estimated completion time based on current power
+  sensor_session_energy: sensor.steve_session_energy             # Calculated energy added this session (Wallbox based)
+  sensor_session_efficiency: sensor.steve_session_efficiency     # Calculated charging efficiency % (Car Energy / Wall Energy)
+  sensor_range_at_target: sensor.steve_range_at_soc_km           # Estimated range (km) when the target SOC is reached
+
+  # ==========================================
+  # 8. Notifications
+  # ==========================================
+  notify_service: notify/andrea  # Service used to send push notifications
