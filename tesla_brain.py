@@ -1,8 +1,8 @@
 """
-Tesla Load Manager - Brain Module (v7.5)
-Feature: FULL VERBOSE LOGGING + CENTRALIZED NOTIFICATIONS
-Includes: Climate Priority, 100% Target Fix, Smart Wake-up, User Stop Detection.
-Updates: Overload specific alert, Recovery logic fixed, ALL DEBUG LOGS RESTORED.
+Tesla Load Manager - Brain Module (v7.6)
+Feature: UNIFIED CHARGE STATE LOGIC
+Includes: Centralized handling for Start/Stop/Complete transitions across ALL modes.
+Updates: Fixes missing manual stop notification in 'Management Only'.
 """
 import datetime
 import inspect 
@@ -13,7 +13,7 @@ from enum import Enum
 # === CONFIGURATION ===
 WAKE_RETRY_INTERVAL = 15    
 POWER_BUFFER_W = 250        
-STABLE_GRID_WAIT = 2       
+STABLE_GRID_WAIT = 1      
 HYSTERESIS_PCT = 5          
 PLUG_GRACE_SECONDS = 10
 NOTIFICATION_TIMES = 1 
@@ -83,6 +83,7 @@ class TeslaDecision:
     sensor_info: str = ""           
     sensor_start_msg: str = ""      
     est_range_at_target: int = 0    
+    est_range_at_target_auto_limit: int = 0
     session_kwh: float = 0.0        
     session_eff: float = 0.0        
 
@@ -109,12 +110,19 @@ class TeslaBrain:
         self._last_start_charge_notified: Optional[datetime.datetime] = None
         self._charge_complete_notified: bool = False
         self._waiting_complete_notified: bool = False
+        self._gestione_only_overload_pause: bool = False
+        self._pending_recovery_notification: bool = False
 
         self._session_start_wall: Optional[float] = None
         self._session_start_tesla: Optional[float] = None
         self._last_end_time: str = "--:--"
         self._last_dep_time: str = ""
         self._low_voltage_notified: bool = False
+        
+        # SOC Milestone tracking (every 10%)
+        self._last_milestone_soc: int = 0
+        self._last_milestone_time: Optional[datetime.datetime] = None
+        self._last_milestone_kwh: float = 0.0
 
     def _log(self, msg: str):
         if self._log_cb:
@@ -133,15 +141,16 @@ class TeslaBrain:
         title_map = {
             'plugged':            '🔌 Cavo Collegato',
             'unplugged':          '🔌 Cavo Scollegato',
-            'start_charge':       '▶️ Avvio Ricarica',
-            'resume_charge':      '⏯️ Ripresa Automatica',
+            'start_charge':       '▶️ Ricarica Avviata',          # Aggiornato
+            'resume_charge':      '⏯️ Ricarica Ripristinata',     # Aggiornato per la tua richiesta
             'waiting_complete':   '⏳ Attesa Completamento',
             'auto_start_blocked': '⚠️ Avvio Bloccato (Cavo)',
-            'recover':            '🔄 Recupero Ricarica',
+            'recover':            '🔄 Recupero Sessione',        # Distinto da ripristino (es. riavvio script)
             'charge_complete':    '✅ Ricarica Completata',
             'stop_charge':        '⏹️ Fine Ricarica',
             'stop_overload':      '⚠️ Stop per Sovraccarico',
             'voltage_problem':    '⚡ Problema Tensione',
+            'soc_milestone':      '🔋 Milestone Raggiunto',
         }
         title = title_map.get(reason, reason)
 
@@ -165,6 +174,8 @@ class TeslaBrain:
             'dep_time':      (65, "🚗 Partenza: {dep_time}"),
             'session_kwh':   (70, "⚡ Sessione: {session_kwh:.2f} kWh"),
             'session_eff':   (75, "🔋 Efficienza: {session_eff:.1f}%"),
+            'milestone_kwh': (76, "⚡ Energia: {milestone_kwh:.2f} kWh"),
+            'milestone_time':(77, "⏱️ Tempo: {milestone_time}"),
             'target_amp':    (80, "🎯 Amperaggio Target: {target_amp}A"),
             'real_amps':     (85, "🔌 Corrente Reale: {real_amps}A"),
             'volt':          (90, "⚡ Tensione: {volt}V"),
@@ -381,17 +392,27 @@ class TeslaBrain:
             self._log(f"EVAL: Cavo scollegato -> False")
             return False, "Scollegata", "Scollegata", display_start
 
-        # 1. CLIMA
+        # 1. GESTIONE ONLY - SOLO OVERCURRENT, NESSUN CONTROLLO SOC
+        if state.mode == Mode.MANAGEMENT_ONLY.value:
+            is_charging = state.chg_state == "Charging"
+            # Se in pausa per overload, mantieni should=True per ripresa automatica
+            if self._gestione_only_overload_pause and not is_charging:
+                self._log(f"EVAL: Gestione Only, in pausa overload -> True (attesa ripresa)")
+                return True, "Gestione Only", "Pausa Overload (ripresa auto)", "---"
+            self._log(f"EVAL: Gestione Only, chg_state={state.chg_state} -> {is_charging} (no SOC check)")
+            return is_charging, "Gestione Only", "Solo Gestione Potenza", "---"
+
+        # 2. CLIMA
         if state.clim_on: 
             self._log(f"EVAL: Clima attivo -> True (priorita' assoluta)")
             return True, "Clima Attivo", "Clima Attivo - Ricarica Forzata", start_time_str
 
-        # 2. AUTO COMPLETE
+        # 3. AUTO COMPLETE
         if state.chg_state.lower() == "complete":
             self._log(f"EVAL: Auto segnala Complete -> False")
             return False, "Carica Completa", "Carica Completa (Auto)", "Completato"
 
-        # 3. TARGET RAGGIUNTO (Special Case Logic)
+        # 4. TARGET RAGGIUNTO (Special Case Logic)
         if state.soc >= state.target_soc:
             if state.target_soc == 100 or state.car_charge_limit < state.target_soc:
                 self._log(f"EVAL: SOC {state.soc}% >= Target {state.target_soc}% but special-case (100% or auto-limit lower) -> keep until Complete")
@@ -439,18 +460,12 @@ class TeslaBrain:
             else:
                 self._log(f"EVAL: Auto in carica ma sessione non attiva e nessun trigger valido -> Ignora")
 
-        # 5. GESTIONE ONLY
-        if state.mode == Mode.MANAGEMENT_ONLY.value:
-            is_charging = state.chg_state == "Charging"
-            self._log(f"EVAL: Gestione Only, chg_state={state.chg_state} -> {is_charging}")
-            return is_charging, "Gestione Only", "Solo Gestione Potenza", "---"
-        
-        # 6. MANUALE
-        elif state.mode == Mode.MANUAL.value:
+        # 5. MANUALE
+        if state.mode == Mode.MANUAL.value:
             self._log(f"EVAL: Modo Manuale -> True")
             return True, "Manuale", f"Carica Manuale -> {state.target_soc}%", "ADESSO"
         
-        # 7. SMART
+        # 6. SMART
         elif state.mode == Mode.SMART.value:
             if not schedule.is_valid or schedule.start_dt is None:
                 self._log(f"EVAL SMART: Schedule non valido -> False")
@@ -487,11 +502,17 @@ class TeslaBrain:
             is_recovering = state.chg_state == "Charging"
             if is_recovering: self._last_start_charge_notified = now
             
-            notif_kwargs = dict(range_now=state.range_now, est_range=d.est_range_at_target,
-                                start_time=d.start_time, end_time=d.end_time, is_recovering=is_recovering,
-                                mode=state.mode, soc=state.soc, soc_target=state.target_soc)
-            if state.car_charge_limit is not None and state.car_charge_limit < state.target_soc:
-                notif_kwargs['car_limit'] = state.car_charge_limit
+            if state.mode == Mode.MANAGEMENT_ONLY.value:
+                notif_kwargs = dict(is_recovering=is_recovering,
+                                    mode=state.mode, soc=state.soc, 
+                                    soc_target=state.car_charge_limit,
+                                    range_now=state.range_now, est_range=d.est_range_at_target)
+            else:
+                notif_kwargs = dict(range_now=state.range_now, est_range=d.est_range_at_target,
+                                    start_time=d.start_time, end_time=d.end_time, is_recovering=is_recovering,
+                                    mode=state.mode, soc=state.soc, soc_target=state.target_soc)
+                if state.car_charge_limit is not None and state.car_charge_limit < state.target_soc:
+                    notif_kwargs['car_limit'] = state.car_charge_limit
 
             self._send_notification(d, 'plugged', **notif_kwargs)
             self._session_start_wall = state.wall_energy 
@@ -508,37 +529,112 @@ class TeslaBrain:
             self._session_active = False
             self._charge_complete_notified = False
             self._low_voltage_notified = False
+            # Removed separate flag reset for gestione_only
             try:
                 self._last_plugged_at = 0.0
                 self._log("EVENT: Cavo scollegato - reset _last_plugged_at")
             except: pass
 
-        # === 2. EVENTI DI STOP/BLOCCO ===
-        if d.action == Action.STOP_CHARGE:
-            if d.reason == "Overload":
-                # FIX: NON spegnere la sessione qui. È solo una pausa.
-                if self._session_active and state.chg_state == "Charging":
-                    self._send_notification(d, 'stop_overload', detail=d.sensor_info, soc=state.soc, real_amps=int(state.real_amps))
-                    self._log(f"EVENT: Pausa per Overload (Sessione mantenuta attiva)")
+        # === 2. UNIFIED STATE TRANSITION LOGIC ===
+        current_st = state.chg_state
+        prev_st = self._last_chg_state
+        is_charging = current_st == "Charging"
+        was_charging = prev_st == "Charging"
+        is_complete = current_st == "Complete"
 
-            elif d.reason == "Stop Manuale (Switch)":
-                 if self._session_active:
+        # A) TRANSITION: STARTED CHARGING (Any Mode)
+        if is_charging and not was_charging:
+            # Determina se è un ripristino controllando:
+            # 1. Il motivo esplicito (nel ciclo corrente)
+            # 2. La bandierina pendente (dal ciclo precedente in Gestione Only)
+            # 3. Se la sessione era già attiva (per Smart/Manual in pausa overload)
+            is_resume = (d.reason == "Ripresa post-overload" or 
+                         self._pending_recovery_notification or 
+                         (self._session_active and state.mode != Mode.MANAGEMENT_ONLY.value))
+            
+            self._session_active = True 
+            
+            # 1. RIPRISTINO DA OVERLOAD / PAUSA
+            if is_resume:
+                self._send_notification(d, 'resume_charge', 
+                                        detail="Carico rientrato, ricarica ripristinata.",
+                                        soc=state.soc, soc_target=state.target_soc,
+                                        start_time=d.start_time, end_time=d.end_time)
+                self._log(f"EVENT: Ricarica Ripristinata (Post-Overload/Resume)")
+                self._pending_recovery_notification = False  # Reset bandierina
+
+            # 2. RECUPERO DOPO RIAVVIO SCRIPT
+            elif d.reason.startswith("Primo avvio"):
+                self._send_notification(d, 'recover', 
+                                        detail=d.sensor_info, soc=state.soc,
+                                        end_time=d.end_time, start_time=d.sensor_start_msg,
+                                        range_now=state.range_now, est_range=d.est_range_at_target_auto_limit)
+                self._log(f"EVENT: Sessione Recuperata al riavvio")
+
+            # 3. AVVIO STANDARD (Switch Manuale, Orario, Cavo)
+            else:
+                should_notify = True
+                if self._last_start_charge_notified and (now - self._last_start_charge_notified).total_seconds() < NOTIFICATION_TIMES:
+                    should_notify = False
+                
+                if should_notify:
+                    target_disp = state.car_charge_limit if state.mode == Mode.MANAGEMENT_ONLY.value else state.target_soc
+                    detail_msg = "Ricarica avviata (Gestione Only)" if state.mode == Mode.MANAGEMENT_ONLY.value else ""
+                    
+                    self._send_notification(d, 'start_charge', 
+                                            soc=state.soc, soc_target=target_disp, 
+                                            start_time=d.start_time, end_time=d.end_time,
+                                            detail=detail_msg)
+                    self._last_start_charge_notified = now
+                    self._charge_complete_notified = False
+                    self._log(f"EVENT: Ricarica Avviata (Standard)")
+
+        # B) TRANSITION: STOPPED CHARGING (Not Complete)
+        elif was_charging and not is_charging and not is_complete:
+            # Check 1: System Initiated Stops
+            if d.action == Action.STOP_CHARGE:
+                if d.reason == "Overload":
+                    self._send_notification(d, 'stop_overload', detail=d.sensor_info, soc=state.soc)
+                    self._log(f"EVENT: Pausa per Overload (Sessione mantenuta attiva)")
+                    # Do NOT clear _session_active here to allow recovery
+                
+                elif d.reason == "Stop Manuale (Switch)":
                     self._send_notification(d, 'stop_charge', msg="Stop Manuale da Switch HA", soc=state.soc)
                     self._session_active = False
 
-            elif d.reason == "Auto-Start Cavo":
-                stop_delta = 0 
-                if "entro" in d.sensor_info: 
-                    try: stop_delta = int(d.sensor_info.split("entro ")[1].split("s")[0])
-                    except: pass
-                self._send_notification(d, 'auto_start_blocked', stop_delta=stop_delta)
+                elif d.reason == "Auto-Start Cavo":
+                    stop_delta = 0 
+                    if "entro" in d.sensor_info: 
+                        try: stop_delta = int(d.sensor_info.split("entro ")[1].split("s")[0])
+                        except: pass
+                    self._send_notification(d, 'auto_start_blocked', stop_delta=stop_delta)
 
-            # MODIFICATO: Aggiunto "and d.reason != 'Target Raggiunto'" per evitare doppia notifica
-            elif self._session_active and d.reason != "Target Raggiunto":
-                 self._send_notification(d, 'stop_charge', detail="Carica fermata dal sistema (Condizioni non soddisfatte)", soc=state.soc, range_now=state.range_now)
-                 self._session_active = False
+                elif d.reason != "Target Raggiunto":
+                    self._send_notification(d, 'stop_charge', detail="Carica fermata dal sistema", soc=state.soc)
+                    self._session_active = False
 
-        # === NUOVO BLOCCO: ATTESA COMPLETAMENTO (Inserire qui) ===
+            # Check 2: Manual/External Stops (The car stopped, but we didn't ask for it)
+            else:
+                # This covers "Gestione Only" manual stops AND "Smart/Manual" manual stops
+                self._send_notification(d, 'stop_charge', 
+                                        msg="Ricarica fermata dall'auto (Manual/App)", 
+                                        soc=state.soc, session_kwh=d.session_kwh)
+                self._session_active = False
+                self._log(f"STOP UTENTE: Ricarica fermata dall'auto (Mode: {state.mode}) -> Reset Sessione")
+
+        # C) TRANSITION: COMPLETE (or Calculated Target Reached)
+        # Note: We check 'd.reason == Target Raggiunto' separately because car might still be 'Charging' briefly
+        is_target_stop = (d.reason == "Target Raggiunto" and is_charging)
+        
+        if (is_complete or is_target_stop) and not self._charge_complete_notified:
+             self._send_notification(d, 'charge_complete', soc=state.soc, range_now=state.range_now, session_kwh=d.session_kwh, session_eff=d.session_eff)
+             self._charge_complete_notified = True
+             self._session_active = False
+             self._log(f"EVENT: Ricarica Completata (Reason: {d.reason}, State: {current_st})")
+
+        # === 3. EVENTI SPECIALI (Waiting / Voltage / Milestones) ===
+        
+        # Waiting for complete balancing
         if d.reason == "In Carica (Attesa Complete)":
             if not self._waiting_complete_notified:
                 self._send_notification(d, 'waiting_complete', 
@@ -546,59 +642,18 @@ class TeslaBrain:
                                         soc=state.soc, soc_target=state.target_soc)
                 self._waiting_complete_notified = True
         else:
-            # Reset del flag se lo stato cambia (es. stop effettivo o cambio target)
             self._waiting_complete_notified = False
 
-        # === 3. EVENTI DI COMPLETAMENTO ===
-        # Qui gestiamo sia il 'Complete' dell'auto sia il nostro calcolo "Target Raggiunto"
-        if (state.chg_state == "Complete" or d.reason == "Target Raggiunto") and not self._charge_complete_notified:
-             self._send_notification(d, 'charge_complete', soc=state.soc, session_kwh=d.session_kwh, session_eff=d.session_eff)
-             self._charge_complete_notified = True
-             self._session_active = False
-             self._log(f"EVENT: Ricarica Completata (Reason: {d.reason})")
+        # Resume from Pause (Overload) logic is covered in Transition A (is_charging & !was_charging)
+        # However, if we are in a session, paused (Not charging), and we start again via System:
+        if self._session_active and is_charging and was_charging == False and d.action == Action.START_CHARGE:
+             # This duplicates Transition A logic slightly but handles the specific 'resume' notification nuance
+             # We rely on 'Transition A' generic start notification unless we want specific Resume wording here.
+             # Transition A covers it sufficiently with "Start Charge". 
+             pass
 
-        # === 4. EVENTI DI AVVIO / RECUPERO / RIPRESA ===
-        is_recovery_reason = (d.reason.startswith("Primo avvio") or 
-                              d.reason.startswith("Ripresa") or 
-                              d.reason.startswith("Switch"))
-
-        if is_recovery_reason and not self._session_active:
-             self._send_notification(d, 'recover', 
-                                     detail=d.sensor_info, soc=state.soc, soc_target=state.target_soc,
-                                     end_time=d.end_time, start_time=d.sensor_start_msg,
-                                     range_now=state.range_now, est_range=d.est_range_at_target)
-             self._session_active = True
-             self._log(f"EVENT: Session Recovered (Reason: {d.reason})")
-
-        elif d.action == Action.START_CHARGE:
-            # Caso B: RIPRESA (Sessione già attiva -> es. post-Overload)
-            if self._session_active:
-                should_notify_resume = True
-                if self._last_start_charge_notified and (now - self._last_start_charge_notified).total_seconds() < 60:
-                     should_notify_resume = False
-                
-                if should_notify_resume:
-                    self._send_notification(d, 'resume_charge', 
-                                            detail="Potenza disponibile, ripresa carica.",
-                                            soc=state.soc, 
-                                            start_time=d.start_time, end_time=d.end_time)
-                    self._last_start_charge_notified = now
-                    self._log("EVENT: Ripresa carica dopo pausa (Overload)")
-
-            # Caso C: NUOVO AVVIO (Sessione non attiva)
-            else:
-                should_notify = True
-                if self._last_start_charge_notified and (now - self._last_start_charge_notified).total_seconds() < NOTIFICATION_TIMES:
-                    should_notify = False
-                
-                if should_notify:
-                    self._send_notification(d, 'start_charge', soc=state.soc, soc_target=state.target_soc, start_time=d.start_time, end_time=d.end_time)
-                    self._last_start_charge_notified = now
-                    self._charge_complete_notified = False
-                    self._session_active = True
-
-        # === 5. EVENTI MONITORAGGIO ===
-        if state.chg_state == "Charging" and d.amps_cmd and state.real_amps > 0:
+        # Voltage Monitoring
+        if is_charging and d.amps_cmd and state.real_amps > 0:
             if (d.amps_cmd - state.real_amps) >= 2:
                 if not self._low_voltage_notified:
                     self._send_notification(d, 'voltage_problem', target_amp=d.amps_cmd, real_amps=int(state.real_amps), volt=state.volt)
@@ -606,14 +661,47 @@ class TeslaBrain:
                     self._log(f"WARNING: Corrente limitata! Richiesti {d.amps_cmd}A, Reali {state.real_amps}A")
             else:
                 self._low_voltage_notified = False
-        elif state.chg_state != "Charging":
+        elif not is_charging:
             self._low_voltage_notified = False
+
+        # SOC Milestone (Every 10%)
+        # Logic works on active charging state
+        if is_charging and state.is_plugged:
+            current_milestone = (state.soc // 10) * 10
             
-        if self._session_active and state.chg_state == "Stopped" and self._last_chg_state == "Charging" and d.action != Action.STOP_CHARGE:
-             if state.chg_state != "Complete":
-                 self._send_notification(d, 'stop_charge', msg="Ricarica fermata dall'auto (Manual Stop)", soc=state.soc)
-                 self._session_active = False
-                 self._log("STOP UTENTE: Ricarica fermata dall'auto -> Reset Sessione")
+            if self._last_milestone_soc == 0:
+                self._last_milestone_soc = current_milestone
+                self._last_milestone_time = now
+                self._last_milestone_kwh = d.session_kwh
+            
+            elif current_milestone > self._last_milestone_soc:
+                if self._last_milestone_time:
+                    delta_secs = (now - self._last_milestone_time).total_seconds()
+                    mins = int(delta_secs // 60); secs = int(delta_secs % 60)
+                    time_str = f"{mins}m {secs}s"
+                else: time_str = "N/A"
+                
+                delta_kwh = d.session_kwh - self._last_milestone_kwh
+                
+                # Calc efficienza step
+                if self._session_start_wall is not None and self._session_start_tesla is not None:
+                    delta_wall = max(0, state.wall_energy - self._session_start_wall)
+                    delta_tesla = max(0, state.tesla_energy - self._session_start_tesla)
+                    step_eff = (delta_tesla / delta_wall * 100.0) if delta_wall > 0.01 else 0.0
+                else: step_eff = d.session_eff
+                
+                self._log(f"MILESTONE: Raggiunto {current_milestone}%! Tempo: {time_str}, kWh: {delta_kwh:.2f}, Eff: {step_eff:.1f}%")
+                self._send_notification(d, 'soc_milestone', soc=state.soc, range_now=state.range_now, milestone_time=time_str, milestone_kwh=delta_kwh, session_eff=step_eff)
+                
+                self._last_milestone_soc = current_milestone
+                self._last_milestone_time = now
+                self._last_milestone_kwh = d.session_kwh
+        else:
+            if self._last_milestone_soc != 0:
+                self._log(f"MILESTONE: Reset (non in carica)")
+                self._last_milestone_soc = 0
+                self._last_milestone_time = None
+                self._last_milestone_kwh = 0.0
 
         self._was_plugged = state.is_plugged
 
@@ -625,7 +713,7 @@ class TeslaBrain:
         if switch_just_turned_on: self._log("INPUT: Switch attivato manualmente (OFF->ON)")
         
         self._log("="*30)
-        self._log(f"INPUT: Grid={state.grid_w}W | CarPower={state.real_power_w}W | SOC={state.soc}%")
+        self._log(f"INPUT: Grid={int(state.grid_w)}W | CarPower={int(state.real_power_w)}W | SOC={state.soc}%")
 
         d.available_w, d.calc_amps = self._calculate_power_budget(state)
         schedule = self._calculate_schedule(state)
@@ -633,6 +721,7 @@ class TeslaBrain:
         d.start_time = schedule.start_str
         d.end_time = schedule.end_str
         d.est_range_at_target = int((state.range_now / state.soc) * state.target_soc) if state.soc > 0 else 0
+        d.est_range_at_target_auto_limit = int((state.range_now / state.soc) * state.car_charge_limit) if state.soc > 0 else 0
 
         # --- 1. GESTIONE UTENTE (Switch OFF) ---
         if self._session_active and self._was_switch_on and not state.ha_switch_on:
@@ -643,27 +732,31 @@ class TeslaBrain:
             d.action = Action.STOP_CHARGE
             d.switch_cmd = False
             
+            # Qui dobbiamo rilevare gli eventi PRIMA di aggiornare lo stato
+            self._detect_events(state, d, False) 
+            
+            # Aggiornamento stati passati
             self._was_switch_on = state.ha_switch_on
             self._last_chg_state = state.chg_state
             self._first_run = False 
-            self._detect_events(state, d, False) 
             return d
 
         self._was_switch_on = state.ha_switch_on
-        self._last_chg_state = state.chg_state
+        # CORREZIONE: NON aggiornare qui _last_chg_state, altrimenti _detect_events non vede la differenza!
+        # self._last_chg_state = state.chg_state  <-- RIMOSSO DA QUI
 
         # --- 2. SISTEMA OFF ---
         if state.mode == Mode.OFF.value:
             d.status = "Sistema OFF"
             d.sensor_info = "Sistema Spento"
             d.sensor_start_msg = "OFF"
-            if state.chg_state == "Charging":
-                d.switch_cmd = False 
-                d.action = Action.STOP_CHARGE
-                d.reason = "Sistema OFF"
+            d.action = Action.NONE
+            d.color = "gray"
+            self._log("SISTEMA OFF: Nessun comando inviato all'auto")
             self._update_session_stats(state, d)
             self._first_run = False
-            self._detect_events(state, d, False)
+            self._was_plugged = state.is_plugged
+            self._last_chg_state = state.chg_state # Aggiorno qui perché esco subito
             return d
 
         plug_inserted_now = state.is_plugged and not self._was_plugged
@@ -697,26 +790,92 @@ class TeslaBrain:
             d.amps_cmd = state.min_amps
             d.color = "red"
             self._grid_stable_since = None
+            if state.mode == Mode.MANAGEMENT_ONLY.value:
+                self._gestione_only_overload_pause = True
+                self._log("GESTIONE ONLY: Pausa per overload (riprenderà automaticamente)")
             self._first_run = False
+            
             self._detect_events(state, d, should)
+            self._last_chg_state = state.chg_state # CRITICAL FIX: Aggiorno DOPO detect
             return d
+        
+        # --- 4b. GESTIONE ONLY: RIPRESA POST-OVERLOAD ---
+        if state.mode == Mode.MANAGEMENT_ONLY.value and self._gestione_only_overload_pause:
+            if d.calc_amps >= state.min_amps:
+                self._log("GESTIONE ONLY: Overload rientrato - verifica stabilità rete")
+                
+                is_charging = state.chg_state == "Charging"
+                if not is_charging:
+                    if self._grid_stable_since is None:
+                        self._grid_stable_since = now
+                        d.status = "Check Rete..."
+                        d.sensor_info = f"Attesa stabilità ({STABLE_GRID_WAIT}s)..."
+                        d.color = "orange"
+                        self._first_run = False
+                        
+                        self._detect_events(state, d, True)
+                        self._last_chg_state = state.chg_state # CRITICAL FIX
+                        return d
+                    
+                    elapsed = (now - self._grid_stable_since).total_seconds()
+                    if elapsed < STABLE_GRID_WAIT:
+                        remain = int(STABLE_GRID_WAIT - elapsed)
+                        d.status = f"Rete Stabile ({remain}s)"
+                        d.sensor_info = f"Ripresa tra {remain}s..."
+                        d.color = "orange"
+                        self._first_run = False
+                        
+                        self._detect_events(state, d, True)
+                        self._last_chg_state = state.chg_state # CRITICAL FIX
+                        return d
+                
+                self._log("GESTIONE ONLY: Rete stabile - ripresa ricarica")
+                self._gestione_only_overload_pause = False
+                self._grid_stable_since = None
+                
+                if not is_charging:
+                    d.action = Action.START_CHARGE
+                    d.switch_cmd = True
+                    d.amps_cmd = max(state.min_amps, min(d.calc_amps, state.max_amps))
+                    d.status = f"Ripresa @ {d.amps_cmd}A"
+                    d.sensor_info = "Ripresa post-overload"
+                    d.reason = "Ripresa post-overload"
+                    d.color = "green"
+                    
+                    self._pending_recovery_notification = True
+                    
+                    self._first_run = False
+                    self._detect_events(state, d, True)
+                    self._last_chg_state = state.chg_state
+                    return d
 
         # --- 5. STANDBY / STOP ---
         if not should:
             d.status = f"Standby"
             d.color = "blue"
-            if state.chg_state == "Charging" and not state.clim_on:
-                 d.action = Action.STOP_CHARGE
-                 d.switch_cmd = False
+            if not state.is_plugged:
+                d.action = Action.NONE
+                self._log("STANDBY: Cavo scollegato - nessun comando inviato")
+            elif state.mode == Mode.MANAGEMENT_ONLY.value:
+                d.action = Action.NONE
+                self._log("GESTIONE ONLY: Non interrompo la ricarica")
+            elif state.chg_state == "Charging" and not state.clim_on:
+                d.action = Action.STOP_CHARGE
+                d.switch_cmd = False
+            
             self._first_run = False
+            
             self._detect_events(state, d, should)
+            self._last_chg_state = state.chg_state # CRITICAL FIX
             return d
 
         # --- 6. PRONTEZZA AUTO ---
         is_ready = self._ensure_car_readiness(state, d, now)
         if not is_ready:
             self._first_run = False
+            
             self._detect_events(state, d, should)
+            self._last_chg_state = state.chg_state # CRITICAL FIX
             return d
 
         # --- 7. STABILITA' RETE ---
@@ -728,7 +887,9 @@ class TeslaBrain:
                 d.sensor_info = f"Attesa stabilità ({STABLE_GRID_WAIT}s)..."
                 d.color = "orange"
                 self._first_run = False
+                
                 self._detect_events(state, d, should)
+                self._last_chg_state = state.chg_state # CRITICAL FIX
                 return d
             
             elapsed = (now - self._grid_stable_since).total_seconds()
@@ -738,7 +899,9 @@ class TeslaBrain:
                 d.sensor_info = f"Avvio tra {remain}s..."
                 d.color = "orange"
                 self._first_run = False
+                
                 self._detect_events(state, d, should)
+                self._last_chg_state = state.chg_state # CRITICAL FIX
                 return d
         
         if is_charging: self._grid_stable_since = None 
@@ -767,5 +930,7 @@ class TeslaBrain:
             d.sensor_info = f"Target: {state.target_soc}% • Fine: {d.end_time}"
 
         self._first_run = False
+        
         self._detect_events(state, d, should)
+        self._last_chg_state = state.chg_state # CRITICAL FIX: Aggiorno SOLO ALLA FINE
         return d
