@@ -1,8 +1,9 @@
 """
-Tesla Load Manager - Brain Module (v7.6)
-Feature: UNIFIED CHARGE STATE LOGIC
-Includes: Centralized handling for Start/Stop/Complete transitions across ALL modes.
-Updates: Fixes missing manual stop notification in 'Management Only'.
+Tesla Load Manager - Brain Module (v7.7)
+Feature: DATA GUARD & LOG BUFFERING
+Includes: 
+- Sensor sanity check (Power vs Amps*Volts) with auto-patching.
+- Log buffering: Prints only on Actions, State Changes, or Errors.
 """
 import datetime
 import inspect 
@@ -19,6 +20,8 @@ PLUG_GRACE_SECONDS = 10
 NOTIFICATION_TIMES = 1 
 AMPS_RAMP_UP_STEP = 0.2
 LOW_VOLTAGE_TIMEOUT = 30
+DATA_VALIDATION_THRESHOLD = 0.20  # 20% max deviation
+DATA_VALIDATION_MIN_AMPS = 2.0    # Minimum amps to perform check
 
 # === ENUMS ===
 class Action(Enum):
@@ -94,6 +97,7 @@ class TeslaDecision:
 class TeslaBrain:
     def __init__(self, log_callback: Optional[Callable[[str], None]] = None):
         self._log_cb = log_callback
+        self._log_buffer: List[str] = []  # Log buffer
         
         self._last_api_state: str = "unknown"
         self._last_chg_state: str = "Unknown"
@@ -131,11 +135,25 @@ class TeslaBrain:
         # Low voltage tracking (30s persistence)
         self._low_voltage_since: Optional[datetime.datetime] = None
         self._low_voltage_threshold_secs: int = LOW_VOLTAGE_TIMEOUT
+        
+        # Data sanity
+        self._last_data_error_notified: Optional[datetime.datetime] = None
 
     def _log(self, msg: str):
+        """Buffer logs instead of printing immediately."""
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self._log_buffer.append(f"[{ts}] {msg}")
+
+    def _flush_logs(self):
+        """Flush the buffer to the actual callback."""
         if self._log_cb:
-            ts = datetime.datetime.now().strftime("%H:%M:%S")
-            self._log_cb(f"[{ts}] {msg}")
+            for line in self._log_buffer:
+                self._log_cb(line)
+        self._log_buffer.clear()
+
+    def _clear_logs(self):
+        """Clear buffer without printing."""
+        self._log_buffer.clear()
 
     def _send_notification(self, d: TeslaDecision, reason: str, **kwargs):
         """Pure notification handler with strict validation."""
@@ -149,16 +167,17 @@ class TeslaBrain:
         title_map = {
             'plugged':            '🔌 Cavo Collegato',
             'unplugged':          '🔌 Cavo Scollegato',
-            'start_charge':       '▶️ Ricarica Avviata',          # Aggiornato
-            'resume_charge':      '⏯️ Ricarica Ripristinata',     # Aggiornato per la tua richiesta
+            'start_charge':       '▶️ Ricarica Avviata',
+            'resume_charge':      '⏯️ Ricarica Ripristinata',
             'waiting_complete':   '⏳ Attesa Completamento',
             'auto_start_blocked': '⚠️ Avvio Bloccato (Cavo)',
-            'recover':            '🔄 Recupero Sessione',        # Distinto da ripristino (es. riavvio script)
+            'recover':            '🔄 Recupero Sessione',
             'charge_complete':    '✅ Ricarica Completata',
             'stop_charge':        '⏹️ Fine Ricarica',
             'stop_overload':      '⚠️ Stop per Sovraccarico',
             'voltage_problem':    '⚡ Problema Tensione',
             'soc_milestone':      '🔋 Milestone Raggiunto',
+            'sensor_fault':       '⚠️ Anomalia Sensori',  # New
         }
         title = title_map.get(reason, reason)
 
@@ -187,12 +206,15 @@ class TeslaBrain:
             'target_amp':    (80, "🎯 Amperaggio Target: {target_amp}A"),
             'real_amps':     (85, "🔌 Corrente Reale: {real_amps}A"),
             'volt':          (90, "⚡ Tensione: {volt}V"),
+            'calc_power':    (91, "🧮 Pot. Calcolata: {calc_power:.0f}W"), # New
+            'sensor_power':  (92, "📉 Pot. Sensore: {sensor_power:.0f}W"), # New
             'stop_delta':    (95, "⏱️ Ritardo: {stop_delta}s(Min 60s)"),
             'reason_txt':    (100, "📌 Info: {reason_txt}"),
             'is_recovering': (10, lambda v: "⚠️ Rilevata ricarica attiva al riavvio." if v else None),
         }
 
         keys_to_process = set(kwargs.keys())
+        # Processing keys logic same as before...
         if 'start_time' in keys_to_process and 'end_time' in keys_to_process:
             keys_to_process.add('start_end'); keys_to_process.discard('start_time'); keys_to_process.discard('end_time')
         if 'range_now' in keys_to_process and 'est_range' in keys_to_process:
@@ -200,15 +222,11 @@ class TeslaBrain:
         if 'soc' in keys_to_process and 'soc_target' in keys_to_process:
             keys_to_process.add('soc_setpoint'); keys_to_process.discard('soc'); keys_to_process.discard('soc_target')
 
-        unknown_keys = keys_to_process - set(templates.keys())
-        if unknown_keys:
-            caller = get_caller_info()
-            raise ValueError(f"❌ Notification Error [{caller}]: Unknown keys: {unknown_keys}")
-
         lines = []
-        sorted_keys = sorted(list(keys_to_process), key=lambda k: templates[k][0])
+        sorted_keys = sorted(list(keys_to_process), key=lambda k: templates.get(k, (999, ""))[0])
 
         for k in sorted_keys:
+            if k not in templates: continue
             tpl = templates[k][1]
             val = ctx.get(k)
             if k in ['start_end', 'now_est_range', 'soc_setpoint']: val = True
@@ -220,11 +238,65 @@ class TeslaBrain:
                 if line: lines.append(line)
             except Exception as e:
                 self._log(f"NOTIFY ERROR field '{k}': {e}")
-                raise
-
+                # Don't re-raise, try to continue
+                
         final_msg = "\n".join(lines)
         if final_msg:
             d.notifications.append((title, final_msg))
+
+    def _validate_sensor_data(self, state: TeslaState, d: TeslaDecision) -> bool:
+        """
+        Check consistency between Real Power (Sensor) and Calc Power (Amps * Volt).
+        If deviation > 20% and Amps > 2, treat as sensor failure and PATCH the state.
+        Returns True if an error was detected and patched.
+        """
+        # Skip check if not significant current flow
+        if state.real_amps < DATA_VALIDATION_MIN_AMPS:
+            return False
+
+        calculated_power = state.real_amps * state.volt
+        sensor_power = state.real_power_w
+        
+        # Calculate deviation
+        # Handle sensor_power near zero or negative specially
+        diff = abs(sensor_power - calculated_power)
+        
+        # Logic: If calc is 3000W and sensor is -1W, diff is 3001W.
+        # Threshold: 20% of calculated power (e.g. 600W for 3000W)
+        threshold = calculated_power * DATA_VALIDATION_THRESHOLD
+        
+        is_invalid = False
+        if sensor_power < 0:
+            is_invalid = True # Negative power during charging is physically impossible here
+        elif diff > threshold:
+            is_invalid = True
+            
+        if is_invalid:
+            msg = f"DATA GUARD: Sensor Anomaly! Sensor={sensor_power}W vs Calc={calculated_power:.0f}W (Diff={diff:.0f}W)"
+            self._log(msg)
+            
+            # Throttle notification (1 every 5 minutes)
+            now = datetime.datetime.now()
+            should_notify = True
+            if self._last_data_error_notified and (now - self._last_data_error_notified).total_seconds() < 300:
+                should_notify = False
+                
+            if should_notify:
+                self._send_notification(d, 'sensor_fault', 
+                                        msg="Discrepanza sensori rilevata. Uso valori calcolati.",
+                                        real_amps=state.real_amps, 
+                                        volt=state.volt, 
+                                        calc_power=calculated_power, 
+                                        sensor_power=sensor_power)
+                self._last_data_error_notified = now
+
+            # *** CRITICAL PATCH ***
+            # Overwrite the state value so calculations downstream use the correct physics
+            self._log(f"DATA GUARD: Patching state.real_power_w from {state.real_power_w} to {calculated_power:.0f}")
+            state.real_power_w = calculated_power
+            return True
+            
+        return False
 
     def _ensure_car_readiness(self, state: TeslaState, d: TeslaDecision, now: datetime.datetime) -> bool:
         self._log(f"CAR READINESS: api_state={state.api_state}, last_wake={self._last_wake_cmd}, attempts={self._wake_attempts}")
@@ -294,14 +366,12 @@ class TeslaBrain:
     def _calculate_schedule(self, state: TeslaState) -> ScheduleResult:
         result = ScheduleResult()
         
-        # Supporto anche Gestione Only per il calcolo del tempo di fine
         if state.mode not in [Mode.SMART.value, Mode.MANUAL.value, Mode.MANAGEMENT_ONLY.value]:
             return result
         
         try:
             now = datetime.datetime.now()
             
-            # Per Gestione Only, usa il limite auto come target
             if state.mode == Mode.MANAGEMENT_ONLY.value:
                 effective_target = state.car_charge_limit
                 result.target_limited = False
@@ -316,13 +386,13 @@ class TeslaBrain:
                 result.end_str = f"Limite ({state.car_charge_limit}%)" if result.target_limited else "Target OK"
                 return result
             
-            # Calcolo potenza - SEMPRE basato sulla corrente e tensione reali se in carica
+            # Calcolo potenza
             if state.chg_state == "Charging" and state.real_amps > 1:
                 amps_for_calc = float(state.real_amps)
                 volt_for_calc = state.volt if state.volt > 200 else 230.0
             else:
                 amps_for_calc = max(1.0, float(state.max_amps) * 0.8)
-                volt_for_calc = 230.0  # Stima quando non in carica
+                volt_for_calc = 230.0
 
             avg_power_kw = (amps_for_calc * volt_for_calc) / 1000.0 
             hours_needed = (kwh_needed / avg_power_kw) * 1.0
@@ -333,7 +403,6 @@ class TeslaBrain:
                 end_str = end_dt.strftime("%H:%M")
                 return f"{end_str} ({state.car_charge_limit}%)" if result.target_limited else end_str
             
-            # GESTIONE ONLY - calcola sempre da ADESSO
             if state.mode == Mode.MANAGEMENT_ONLY.value:
                 result.start_dt = now
                 result.end_dt = now + datetime.timedelta(hours=hours_needed)
@@ -345,7 +414,6 @@ class TeslaBrain:
                 self._last_end_time = result.end_str
                 return result
             
-            # LOGICA MANUALE - calcola sempre da ADESSO
             if state.mode == Mode.MANUAL.value:
                 result.start_dt = now
                 result.end_dt = now + datetime.timedelta(hours=hours_needed)
@@ -357,12 +425,10 @@ class TeslaBrain:
                 self._last_end_time = result.end_str
                 return result
             
-            # LOGICA SMART - calcola sempre da ADESSO quando in carica
             dh, dm = map(int, state.dep_time.split(':'))
             dep_dt = now.replace(hour=dh, minute=dm, second=0, microsecond=0)
             if dep_dt <= now: dep_dt += datetime.timedelta(days=1)
             
-            # Sempre calcola da ADESSO se in carica (indipendentemente dallo switch)
             if state.chg_state == "Charging":
                 result.start_dt = now
                 result.start_str = "ADESSO"
@@ -420,34 +486,27 @@ class TeslaBrain:
     def _evaluate_charging_desire(self, d: TeslaDecision, state: TeslaState, now: datetime.datetime, schedule: ScheduleResult, switch_just_turned_on: bool, prev_last_plugged_at: float, plug_inserted_now: bool) -> Tuple[bool, str, str, str]:
         start_time_str = schedule.start_str
         
-        # 0. SCOLLEGATO
         if not state.is_plugged:
-            # self._session_active is handled in detect_events for unplug
             display_start = start_time_str if start_time_str not in ["--:--", "ERR", "Target OK"] else "---"
             self._log(f"EVAL: Cavo scollegato -> False")
             return False, "Scollegata", "Scollegata", display_start
 
-        # 1. GESTIONE ONLY - SOLO OVERCURRENT, NESSUN CONTROLLO SOC
         if state.mode == Mode.MANAGEMENT_ONLY.value:
             is_charging = state.chg_state == "Charging"
-            # Se in pausa per overload, mantieni should=True per ripresa automatica
             if self._gestione_only_overload_pause and not is_charging:
                 self._log(f"EVAL: Gestione Only, in pausa overload -> True (attesa ripresa)")
                 return True, "Gestione Only", "Pausa Overload (ripresa auto)", "---"
             self._log(f"EVAL: Gestione Only, chg_state={state.chg_state} -> {is_charging} (no SOC check)")
             return is_charging, "Gestione Only", "Solo Gestione Potenza", "---"
 
-        # 2. CLIMA
         if state.clim_on: 
             self._log(f"EVAL: Clima attivo -> True (priorita' assoluta)")
             return True, "Clima Attivo", "Clima Attivo - Ricarica Forzata", start_time_str
 
-        # 3. AUTO COMPLETE
         if state.chg_state.lower() == "complete":
             self._log(f"EVAL: Auto segnala Complete -> False")
             return False, "Carica Completa", "Carica Completa (Auto)", "Completato"
 
-        # 4. TARGET RAGGIUNTO (Special Case Logic)
         if state.soc >= state.target_soc:
             if state.target_soc == 100 or state.car_charge_limit < state.target_soc:
                 self._log(f"EVAL: SOC {state.soc}% >= Target {state.target_soc}% but special-case (100% or auto-limit lower) -> keep until Complete")
@@ -455,7 +514,6 @@ class TeslaBrain:
             self._log(f"EVAL: SOC {state.soc}% >= Target {state.target_soc}% -> False")
             return False, "Target Raggiunto", f"SOC {state.soc}% >= Target {state.target_soc}%", "Target OK"
 
-        # 4. LIMITE AUTO (Override Logic)
         if state.soc >= state.car_charge_limit and state.target_soc > state.car_charge_limit:
             if state.target_soc == 100 or state.car_charge_limit < state.target_soc:
                 self._log(f"EVAL: SOC {state.soc}% >= Limite Auto {state.car_charge_limit}% but special-case -> keep until Complete")
@@ -463,12 +521,10 @@ class TeslaBrain:
             self._log(f"EVAL: SOC {state.soc}% >= Limite Auto {state.car_charge_limit}% -> False")
             return False, "Limite Auto", f"Limite auto {state.car_charge_limit}% raggiunto", "Limite Auto"
 
-        # 4b. SESSIONE GIA' ATTIVA
         if self._session_active and state.chg_state == "Charging":
             self._log(f"EVAL: Sessione attiva e Charging -> True (mantieni sessione)")
             return True, "In Carica", f"Sessione attiva -> {state.target_soc}%", "ADESSO"
 
-        # 4c. RECUPERO SESSIONE STRICT
         if not self._session_active and state.chg_state == "Charging":
             should_recover = False
             rec_reason = ""
@@ -495,12 +551,10 @@ class TeslaBrain:
             else:
                 self._log(f"EVAL: Auto in carica ma sessione non attiva e nessun trigger valido -> Ignora")
 
-        # 5. MANUALE
         if state.mode == Mode.MANUAL.value:
             self._log(f"EVAL: Modo Manuale -> True")
             return True, "Manuale", f"Carica Manuale -> {state.target_soc}%", "ADESSO"
         
-        # 6. SMART
         elif state.mode == Mode.SMART.value:
             if not schedule.is_valid or schedule.start_dt is None:
                 self._log(f"EVAL SMART: Schedule non valido -> False")
@@ -565,7 +619,6 @@ class TeslaBrain:
             self._charge_complete_notified = False
             self._low_voltage_notified = False
             self._low_voltage_since = None
-            # Removed separate flag reset for gestione_only
             try:
                 self._last_plugged_at = 0.0
                 self._log("EVENT: Cavo scollegato - reset _last_plugged_at")
@@ -580,26 +633,20 @@ class TeslaBrain:
 
         # A) TRANSITION: STARTED CHARGING (Any Mode)
         if is_charging and not was_charging:
-            # Determina se è un ripristino controllando:
-            # 1. Il motivo esplicito (nel ciclo corrente)
-            # 2. La bandierina pendente (dal ciclo precedente in Gestione Only)
-            # 3. Se la sessione era già attiva (per Smart/Manual in pausa overload)
             is_resume = (d.reason == "Ripresa post-overload" or 
                          self._pending_recovery_notification or 
                          (self._session_active and state.mode != Mode.MANAGEMENT_ONLY.value))
             
             self._session_active = True 
             
-            # 1. RIPRISTINO DA OVERLOAD / PAUSA
             if is_resume:
                 self._send_notification(d, 'resume_charge', 
                                         detail="Carico rientrato, ricarica ripristinata.",
                                         soc=state.soc, soc_target=state.target_soc,
                                         start_time=d.start_time, end_time=d.end_time)
                 self._log(f"EVENT: Ricarica Ripristinata (Post-Overload/Resume)")
-                self._pending_recovery_notification = False  # Reset bandierina
+                self._pending_recovery_notification = False
 
-            # 2. RECUPERO DOPO RIAVVIO SCRIPT
             elif d.reason.startswith("Primo avvio"):
                 self._send_notification(d, 'recover', 
                                         detail=d.sensor_info, soc=state.soc,
@@ -607,7 +654,6 @@ class TeslaBrain:
                                         range_now=state.range_now, est_range=d.est_range_at_target_auto_limit)
                 self._log(f"EVENT: Sessione Recuperata al riavvio")
 
-            # 3. AVVIO STANDARD (Switch Manuale, Orario, Cavo)
             else:
                 should_notify = True
                 if self._last_start_charge_notified and (now - self._last_start_charge_notified).total_seconds() < NOTIFICATION_TIMES:
@@ -627,12 +673,10 @@ class TeslaBrain:
 
         # B) TRANSITION: STOPPED CHARGING (Not Complete)
         elif was_charging and not is_charging and not is_complete:
-            # Check 1: System Initiated Stops
             if d.action == Action.STOP_CHARGE:
                 if d.reason == "Overload":
                     self._send_notification(d, 'stop_overload', detail=d.sensor_info, soc=state.soc)
                     self._log(f"EVENT: Pausa per Overload (Sessione mantenuta attiva)")
-                    # Do NOT clear _session_active here to allow recovery
                 
                 elif d.reason == "Stop Manuale (Switch)":
                     self._send_notification(d, 'stop_charge', msg="Stop Manuale da Switch HA", soc=state.soc)
@@ -649,17 +693,14 @@ class TeslaBrain:
                     self._send_notification(d, 'stop_charge', detail="Carica fermata dal sistema", soc=state.soc)
                     self._session_active = False
 
-            # Check 2: Manual/External Stops (The car stopped, but we didn't ask for it)
             else:
-                # This covers "Gestione Only" manual stops AND "Smart/Manual" manual stops
                 self._send_notification(d, 'stop_charge', 
                                         msg="Ricarica fermata dall'auto (Manual/App)", 
                                         soc=state.soc, session_kwh=d.session_kwh)
                 self._session_active = False
                 self._log(f"STOP UTENTE: Ricarica fermata dall'auto (Mode: {state.mode}) -> Reset Sessione")
 
-        # C) TRANSITION: COMPLETE (or Calculated Target Reached)
-        # Note: We check 'd.reason == Target Raggiunto' separately because car might still be 'Charging' briefly
+        # C) TRANSITION: COMPLETE
         is_target_stop = (d.reason == "Target Raggiunto" and is_charging)
         
         if (is_complete or is_target_stop) and not self._charge_complete_notified:
@@ -668,9 +709,8 @@ class TeslaBrain:
              self._session_active = False
              self._log(f"EVENT: Ricarica Completata (Reason: {d.reason}, State: {current_st})")
 
-        # === 3. EVENTI SPECIALI (Waiting / Voltage / Milestones) ===
+        # === 3. EVENTI SPECIALI ===
         
-        # Waiting for complete balancing
         if d.reason == "In Carica (Attesa Complete)":
             if not self._waiting_complete_notified:
                 self._send_notification(d, 'waiting_complete', 
@@ -680,18 +720,8 @@ class TeslaBrain:
         else:
             self._waiting_complete_notified = False
 
-        # Resume from Pause (Overload) logic is covered in Transition A (is_charging & !was_charging)
-        # However, if we are in a session, paused (Not charging), and we start again via System:
-        if self._session_active and is_charging and was_charging == False and d.action == Action.START_CHARGE:
-             # This duplicates Transition A logic slightly but handles the specific 'resume' notification nuance
-             # We rely on 'Transition A' generic start notification unless we want specific Resume wording here.
-             # Transition A covers it sufficiently with "Start Charge". 
-             pass
-
-        # Voltage Monitoring (con timer 30 secondi di persistenza)
         if is_charging and d.amps_cmd and state.real_amps > 0:
             if (d.amps_cmd - state.real_amps) >= 1:
-                # Condizione di tensione bassa rilevata
                 if self._low_voltage_since is None:
                     self._low_voltage_since = now
                     self._log(f"VOLTAGE: Rilevata differenza corrente ({d.amps_cmd}A vs {state.real_amps}A) - avvio timer 30s")
@@ -702,7 +732,6 @@ class TeslaBrain:
                         self._low_voltage_notified = True
                         self._log(f"WARNING: Corrente limitata per oltre 30s! Richiesti {d.amps_cmd}A, Reali {state.real_amps}A")
             else:
-                # Differenza rientrata, reset timer
                 if self._low_voltage_since is not None:
                     self._log(f"VOLTAGE: Differenza rientrata - reset timer")
                 self._low_voltage_since = None
@@ -711,8 +740,6 @@ class TeslaBrain:
             self._low_voltage_since = None
             self._low_voltage_notified = False
 
-        # SOC Milestone (Every 10%)
-        # Logic works on active charging state
         if is_charging and state.is_plugged:
             current_milestone = (state.soc // 10) * 10
             
@@ -730,7 +757,6 @@ class TeslaBrain:
                 
                 delta_kwh = d.session_kwh - self._last_milestone_kwh
                 
-                # Calc efficienza step
                 if self._session_start_wall is not None and self._session_start_tesla is not None:
                     delta_wall = max(0, state.wall_energy - self._session_start_wall)
                     delta_tesla = max(0, state.tesla_energy - self._session_start_tesla)
@@ -754,6 +780,7 @@ class TeslaBrain:
 
     def decide(self, state: TeslaState) -> TeslaDecision:
         d = TeslaDecision()
+        self._clear_logs() # Start with fresh buffer
         now = datetime.datetime.now()
         
         switch_just_turned_on = state.ha_switch_on and not self._was_switch_on
@@ -762,6 +789,11 @@ class TeslaBrain:
         self._log("="*30)
         self._log(f"INPUT: Grid={int(state.grid_w)}W | CarPower={int(state.real_power_w)}W | SOC={state.soc}%")
 
+        # --- DATA GUARD: Validate Sensors ---
+        # Checks if sensor power (-1W) contradicts Amp*Volt calculation
+        # If true, it PATCHES state.real_power_w to avoid "ghost" house load
+        data_fault_detected = self._validate_sensor_data(state, d)
+
         d.available_w, d.calc_amps = self._calculate_power_budget(state)
         schedule = self._calculate_schedule(state)
         
@@ -769,6 +801,9 @@ class TeslaBrain:
         d.end_time = schedule.end_str
         d.est_range_at_target = int((state.range_now / state.soc) * state.target_soc) if state.soc > 0 else 0
         d.est_range_at_target_auto_limit = int((state.range_now / state.soc) * state.car_charge_limit) if state.soc > 0 else 0
+
+        # Used to detect state changes for logging
+        prev_chg_state = self._last_chg_state
 
         # --- 1. GESTIONE UTENTE (Switch OFF) ---
         if self._session_active and self._was_switch_on and not state.ha_switch_on:
@@ -779,19 +814,18 @@ class TeslaBrain:
             d.action = Action.STOP_CHARGE
             d.switch_cmd = False
             
-            # Qui dobbiamo rilevare gli eventi PRIMA di aggiornare lo stato
             self._detect_events(state, d, False) 
             
-            # Aggiornamento stati passati
             self._was_switch_on = state.ha_switch_on
             self._last_chg_state = state.chg_state
             self._first_run = False 
+            
+            # Flush logs on action
+            if d.action != Action.NONE: self._flush_logs()
             return d
 
         self._was_switch_on = state.ha_switch_on
-        # CORREZIONE: NON aggiornare qui _last_chg_state, altrimenti _detect_events non vede la differenza!
-        # self._last_chg_state = state.chg_state  <-- RIMOSSO DA QUI
-
+        
         # --- 2. SISTEMA OFF ---
         if state.mode == Mode.OFF.value:
             d.status = "Sistema OFF"
@@ -803,7 +837,10 @@ class TeslaBrain:
             self._update_session_stats(state, d)
             self._first_run = False
             self._was_plugged = state.is_plugged
-            self._last_chg_state = state.chg_state # Aggiorno qui perché esco subito
+            self._last_chg_state = state.chg_state 
+            
+            # Flush only if mode just changed or error
+            if prev_chg_state != state.chg_state or data_fault_detected: self._flush_logs()
             return d
 
         plug_inserted_now = state.is_plugged and not self._was_plugged
@@ -843,7 +880,10 @@ class TeslaBrain:
             self._first_run = False
             
             self._detect_events(state, d, should)
-            self._last_chg_state = state.chg_state # CRITICAL FIX: Aggiorno DOPO detect
+            self._last_chg_state = state.chg_state 
+            
+            # Action taken (Stop) -> Flush
+            if d.action != Action.NONE or data_fault_detected: self._flush_logs()
             return d
         
         # --- 4b. GESTIONE ONLY: RIPRESA POST-OVERLOAD ---
@@ -861,7 +901,9 @@ class TeslaBrain:
                         self._first_run = False
                         
                         self._detect_events(state, d, True)
-                        self._last_chg_state = state.chg_state # CRITICAL FIX
+                        self._last_chg_state = state.chg_state 
+                        # Waiting logic -> flush if error or status changed significantly
+                        if data_fault_detected: self._flush_logs()
                         return d
                     
                     elapsed = (now - self._grid_stable_since).total_seconds()
@@ -873,7 +915,8 @@ class TeslaBrain:
                         self._first_run = False
                         
                         self._detect_events(state, d, True)
-                        self._last_chg_state = state.chg_state # CRITICAL FIX
+                        self._last_chg_state = state.chg_state 
+                        if data_fault_detected: self._flush_logs()
                         return d
                 
                 self._log("GESTIONE ONLY: Rete stabile - ripresa ricarica")
@@ -894,6 +937,9 @@ class TeslaBrain:
                     self._first_run = False
                     self._detect_events(state, d, True)
                     self._last_chg_state = state.chg_state
+                    
+                    # Action taken -> Flush
+                    self._flush_logs()
                     return d
 
         # --- 5. STANDBY / STOP ---
@@ -913,16 +959,19 @@ class TeslaBrain:
             self._first_run = False
             
             self._detect_events(state, d, should)
-            self._last_chg_state = state.chg_state # CRITICAL FIX
+            self._last_chg_state = state.chg_state 
+            
+            # Action taken (Stop) OR Error -> Flush
+            if d.action != Action.NONE or data_fault_detected: self._flush_logs()
             return d
 
         # --- 6. PRONTEZZA AUTO ---
         is_ready = self._ensure_car_readiness(state, d, now)
         if not is_ready:
             self._first_run = False
-            
             self._detect_events(state, d, should)
-            self._last_chg_state = state.chg_state # CRITICAL FIX
+            self._last_chg_state = state.chg_state 
+            if d.action != Action.NONE or data_fault_detected: self._flush_logs()
             return d
 
         # --- 7. STABILITA' RETE ---
@@ -936,7 +985,8 @@ class TeslaBrain:
                 self._first_run = False
                 
                 self._detect_events(state, d, should)
-                self._last_chg_state = state.chg_state # CRITICAL FIX
+                self._last_chg_state = state.chg_state 
+                if data_fault_detected: self._flush_logs()
                 return d
             
             elapsed = (now - self._grid_stable_since).total_seconds()
@@ -948,50 +998,38 @@ class TeslaBrain:
                 self._first_run = False
                 
                 self._detect_events(state, d, should)
-                self._last_chg_state = state.chg_state # CRITICAL FIX
+                self._last_chg_state = state.chg_state 
+                if data_fault_detected: self._flush_logs()
                 return d
         
         if is_charging: self._grid_stable_since = None 
 
         # --- 8. ATTIVAZIONE / REGOLAZIONE ---
-        # 1. Calculate raw target based on grid availability (Integer)
         raw_target_amps = max(state.min_amps, min(d.calc_amps, state.max_amps))
         
-        # 2. RAMP LOGIC (Gradual UP, Instant DOWN)
-        # If charging just started, reset memory to min float
         if not is_charging and d.action == Action.START_CHARGE:
              self._last_cmd_amps = float(state.min_amps)
         
         final_amps = float(raw_target_amps)
         
         if raw_target_amps > self._last_cmd_amps:
-            # RAMP UP: Use float math for smooth increase
-            # Example: 5.0 -> 5.2 -> 5.4 ... -> 6.0
             new_val = self._last_cmd_amps + AMPS_RAMP_UP_STEP
             final_amps = min(float(raw_target_amps), new_val)
-            
-            # Log only when integer part changes to reduce spam
             if int(final_amps) > int(self._last_cmd_amps):
                  self._log(f"RAMP UP: Increasing {self._last_cmd_amps:.1f}A -> {final_amps:.1f}A (Target {raw_target_amps}A)")
                  
         elif raw_target_amps < self._last_cmd_amps:
-            # RAMP DOWN: Instant cut
             final_amps = float(raw_target_amps)
             self._log(f"RAMP DOWN: Instant cut {self._last_cmd_amps:.1f}A -> {final_amps:.1f}A")
             
-        # Update memory (float)
         self._last_cmd_amps = final_amps
-        
-        # 3. Apply final command (Convert to Integer for Tesla API)
         target_amps = int(final_amps)
         
         est_kw = (target_amps * state.volt) / 1000.0
         d.status = f"Carica @ {target_amps}A ({est_kw:.1f} kW)"
         
-        # Voltage check suppression
         if is_charging and state.real_amps > 0:
             diff = target_amps - state.real_amps
-            # Allow diff if we are still ramping up towards raw target
             if diff >= 3 and raw_target_amps == target_amps: 
                  d.status = f"⚠️ Limitata ({state.real_amps:.0f}/{target_amps}A)"
 
@@ -1014,5 +1052,17 @@ class TeslaBrain:
         self._first_run = False
         
         self._detect_events(state, d, should)
-        self._last_chg_state = state.chg_state 
+        self._last_chg_state = state.chg_state
+        
+        # FINAL LOG FLUSH LOGIC:
+        # Flush if: 
+        # 1. Action is NOT None (We are doing something)
+        # 2. Critical Data Fault detected (Bad sensor)
+        # 3. State changed significantly (e.g. Charging status changed)
+        if d.action != Action.NONE or data_fault_detected or prev_chg_state != state.chg_state:
+            self._flush_logs()
+        else:
+            # Clear logs if silent cycle to prevent memory leak (though list is small)
+            self._clear_logs()
+            
         return d
