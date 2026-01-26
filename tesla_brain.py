@@ -346,11 +346,12 @@ class TeslaBrain:
             d.session_eff = 0.0
             self._log(f"SESSION STATS: Cavo scollegato -> reset stats")
             return
-            
-        if self._session_active and self._session_start_wall is None:
+        
+        # Initialize session values when charging is active (fallback if _detect_events hasn't run yet)
+        if state.chg_state == "Charging" and self._session_start_wall is None:
             self._session_start_wall = state.wall_energy
             self._session_start_tesla = state.tesla_energy
-            self._log(f"SESSION STATS: Nuova sessione! wall_start={state.wall_energy:.3f} kWh | tesla_start={state.tesla_energy:.3f} kWh")
+            self._log(f"SESSION STATS: Init sessione (charging detected)! wall_start={state.wall_energy:.3f} kWh | tesla_start={state.tesla_energy:.3f} kWh")
             
         if self._session_start_wall is not None:
             delta_wall = max(0, state.wall_energy - self._session_start_wall)
@@ -619,9 +620,12 @@ class TeslaBrain:
             self._charge_complete_notified = False
             self._low_voltage_notified = False
             self._low_voltage_since = None
+            # Reset session tracking values
+            self._session_start_wall = None
+            self._session_start_tesla = None
             try:
                 self._last_plugged_at = 0.0
-                self._log("EVENT: Cavo scollegato - reset _last_plugged_at")
+                self._log("EVENT: Cavo scollegato - reset _last_plugged_at e session stats")
             except: pass
 
         # === 2. UNIFIED STATE TRANSITION LOGIC ===
@@ -637,8 +641,13 @@ class TeslaBrain:
                          self._pending_recovery_notification or 
                          (self._session_active and state.mode != Mode.MANAGEMENT_ONLY.value))
             
-            self._session_active = True 
+            self._session_active = True
             
+            # Initialize session values when charging actually starts (if not already set)
+            self._session_start_wall = state.wall_energy
+            self._session_start_tesla = state.tesla_energy
+            self._log(f"SESSION INIT (charge start): wall={state.wall_energy:.3f} kWh, tesla={state.tesla_energy:.3f} kWh") 
+        
             if is_resume:
                 self._send_notification(d, 'resume_charge', 
                                         detail="Carico rientrato, ricarica ripristinata.",
@@ -681,6 +690,8 @@ class TeslaBrain:
                 elif d.reason == "Stop Manuale (Switch)":
                     self._send_notification(d, 'stop_charge', msg="Stop Manuale da Switch HA", soc=state.soc)
                     self._session_active = False
+                    self._session_start_wall = None
+                    self._session_start_tesla = None
 
                 elif d.reason == "Auto-Start Cavo":
                     stop_delta = 0 
@@ -692,13 +703,18 @@ class TeslaBrain:
                 elif d.reason != "Target Raggiunto":
                     self._send_notification(d, 'stop_charge', detail="Carica fermata dal sistema", soc=state.soc)
                     self._session_active = False
+                    self._session_start_wall = None
+                    self._session_start_tesla = None
+                    self._log(f"SESSION RESET: Carica fermata dal sistema")
 
             else:
                 self._send_notification(d, 'stop_charge', 
                                         msg="Ricarica fermata dall'auto (Manual/App)", 
                                         soc=state.soc, session_kwh=d.session_kwh)
                 self._session_active = False
-                self._log(f"STOP UTENTE: Ricarica fermata dall'auto (Mode: {state.mode}) -> Reset Sessione")
+                self._session_start_wall = None
+                self._session_start_tesla = None
+                self._log(f"STOP UTENTE: Ricarica fermata dall'auto (Mode: {state.mode}) -> Reset Sessione e Stats")
 
         # C) TRANSITION: COMPLETE
         is_target_stop = (d.reason == "Target Raggiunto" and is_charging)
@@ -707,7 +723,10 @@ class TeslaBrain:
              self._send_notification(d, 'charge_complete', soc=state.soc, range_now=state.range_now, session_kwh=d.session_kwh, session_eff=d.session_eff)
              self._charge_complete_notified = True
              self._session_active = False
-             self._log(f"EVENT: Ricarica Completata (Reason: {d.reason}, State: {current_st})")
+             # Reset session values so next charge starts fresh (even if cable stays connected)
+             self._session_start_wall = None
+             self._session_start_tesla = None
+             self._log(f"EVENT: Ricarica Completata (Reason: {d.reason}, State: {current_st}) -> Session Stats Reset")
 
         # === 3. EVENTI SPECIALI ===
         
